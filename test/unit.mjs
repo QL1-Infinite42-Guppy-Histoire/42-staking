@@ -2,7 +2,8 @@
 import assert from "node:assert";
 import {
   valoperFromHex, bech32Encode, hexToBytes,
-  percentOf, delegateMax, gasReserve, format42, format42Int, format42Personal, parse42ToWei, weiToDecimalString, E18,
+  percentOf, delegateMax, gasReserve, format42, format42Int, format42Personal, format42Reward,
+  estimateRewardRate, parse42ToWei, weiToDecimalString, E18,
 } from "../src/chain.js";
 
 // bech32 known pair (live-verified)
@@ -53,6 +54,32 @@ assert.strictEqual(format42Personal(-15n * E18 / 10n), "-1.5");
 assert.strictEqual(parse42ToWei("1.5"), 15n * E18 / 10n);
 assert.strictEqual(weiToDecimalString(percentOf(delegateMax(bal, gp), 100)), weiToDecimalString(delegateMax(bal, gp)));
 console.log("format/parse: OK");
+
+// Reward display (2026-12-31): exactly 7 decimals, trailing zeros kept,
+// truncated never rounded; fractional-wei estimates (count-up) accepted.
+assert.strictEqual(format42Reward(0n), "0.0000000");
+assert.strictEqual(format42Reward(15n * E18 / 10n), "1.5000000");
+assert.strictEqual(format42Reward(123456789n * E18 / 100000000n), "1.2345678"); // 1.23456789 truncated
+assert.strictEqual(format42Reward(10850n * E18 + 42n * 10n ** 11n), "10,850.0000042");
+assert.strictEqual(format42Reward(1.23456789e18), "1.2345678"); // Number wei estimate
+assert.strictEqual(format42Reward(-15n * E18 / 10n), "-1.5000000");
+// Rate estimation from two reads 5s apart: +0.00005 [42] => 1e-5 [42]/s.
+assert.strictEqual(estimateRewardRate(E18, 0, E18 + 5n * 10n ** 13n, 5000), 1e13);
+assert.strictEqual(estimateRewardRate(E18, 0, E18, 5000), null); // flat: no new block
+assert.strictEqual(estimateRewardRate(E18, 0, 0n, 5000), null); // claim decrease
+assert.strictEqual(estimateRewardRate(E18, 0, E18 + 10n * E18, 5000), null); // implausible jump
+assert.strictEqual(estimateRewardRate(E18, 0, E18 + 1n, 100), null); // too soon
+// Count-up simulation: actual 1.0 [42], rate 1e-5 [42]/s, +3s => 1.0000300,
+// and the monotonic clamp keeps the shown value from rolling back when a
+// sync lands slightly below the estimate.
+{
+  const rate = 1e13; // wei/s
+  const shown = Math.max(1e18, 1e18 + rate * 3);
+  assert.strictEqual(format42Reward(shown), "1.0000300");
+  const syncedActual = 1e18 + rate * 2.9; // sync a hair below estimate
+  assert.strictEqual(format42Reward(Math.max(shown, syncedActual)), "1.0000300");
+}
+console.log("reward 7dp + count-up: OK");
 
 // Connect button: always visible (regression guard for the source wiring).
 // - rendered immediately + unconditionally, never gated on window.ethereum

@@ -2,8 +2,9 @@ import { BrowserProvider, Contract } from "ethers";
 import {
   CHAIN_ID_HEX, EXPLORER_TX, STAKING_PRECOMPILE, DISTRIBUTION_PRECOMPILE,
   STAKING_ABI, DISTRIBUTION_ABI, GAS_LIMITS, FALLBACK_GAS_PRICE, UNBONDING_DAYS,
-  E18, percentOf, delegateMax, format42, format42Int, format42Personal, weiToDecimalString,
-  getReadProvider, fetchValidators, fetchMyState, fetchValidatorCommission,
+  E18, percentOf, delegateMax, format42, format42Int, format42Personal, format42Reward,
+  estimateRewardRate, weiToDecimalString,
+  getReadProvider, fetchValidators, fetchMyState, fetchTotalRewards, fetchValidatorCommission,
   getReadFailures,
 } from "./chain.js";
 import { t, LANG, LOCALE } from "./i18n.js";
@@ -85,6 +86,126 @@ let myState = null;
 let myValidator = null; // validator object when connected address is an operator
 let myCommissionWei = 0n;
 const CLAIM_MIN_WEI = 10n ** 12n; // 0.000001 [42]
+
+// ---- real-time reward count-up (2026-12-31) ----------------------------------
+// Accumulated rewards render to 7 decimal places and count up in real
+// time between chain reads: display = last actual + estimated rate ×
+// elapsed. Every 5s only delegationTotalRewards is re-read to sync to
+// the actual value and re-estimate the rate (EMA-smoothed). The rendered
+// value never rolls back on a small sync correction (it freezes until
+// the actual catches up); a large drop — a claim — snaps to actual.
+const REWARD_SYNC_MS = 5000;
+const REWARD_TICK_MS = 100;
+let rewardTicker = null; // { address, actualTotal, actualByVal, actualAt,
+                         //   rateTotal, rateByVal, shownTotal, shownByVal,
+                         //   tickTimer, syncTimer, syncing, lastTotalLen }
+function stopRewardTicker() {
+  if (!rewardTicker) return;
+  clearInterval(rewardTicker.tickTimer);
+  clearInterval(rewardTicker.syncTimer);
+  rewardTicker = null;
+}
+function rewardEstimate(actualWei, rateWeiPerSec, actualAt, nowMs) {
+  return Number(actualWei) + (rateWeiPerSec || 0) * Math.max(0, nowMs - actualAt) / 1000;
+}
+function renderRewardValues() {
+  const tk = rewardTicker;
+  if (!tk || !myState) return;
+  const now = Date.now();
+  // Monotonic clamp: never render below the previously shown value.
+  tk.shownTotal = Math.max(tk.shownTotal,
+    rewardEstimate(tk.actualTotal, tk.rateTotal, tk.actualAt, now));
+  const el = $("stRewards");
+  const text = format42Reward(tk.shownTotal) + " 42";
+  if (el.textContent !== text) {
+    el.textContent = text;
+    if (text.length !== tk.lastTotalLen) { tk.lastTotalLen = text.length; fitToWidth(el); }
+  }
+  document.querySelectorAll(".reward-amt").forEach((span) => {
+    const val = span.dataset.val;
+    const actual = tk.actualByVal.get(val);
+    if (actual === undefined) return;
+    const shown = Math.max(tk.shownByVal.get(val) ?? 0,
+      rewardEstimate(actual, tk.rateByVal.get(val) || 0, tk.actualAt, now));
+    tk.shownByVal.set(val, shown);
+    const t2 = format42Reward(shown);
+    if (span.textContent !== t2) span.textContent = t2;
+  });
+}
+async function syncRewards() {
+  const tk = rewardTicker;
+  if (!tk || tk.syncing || !myAddress || tk.address !== myAddress) return;
+  if (typeof document !== "undefined" && document.hidden) return;
+  tk.syncing = true;
+  try {
+    const byVal = await fetchTotalRewards(myAddress);
+    if (rewardTicker !== tk || tk.address !== myAddress || !myState) return;
+    // An empty map while we hold rewards means the read failed (the
+    // helper swallows RPC errors) — keep counting from the last actual
+    // instead of zeroing the display.
+    if (byVal.size === 0 && tk.actualTotal > 0n) return;
+    const now = Date.now();
+    let newTotal = 0n;
+    const newByVal = new Map();
+    for (const d of myState.delegations) {
+      const v = byVal.get(d.validator.valoper) ?? 0n;
+      newByVal.set(d.validator.valoper, v);
+      newTotal += v;
+      d.rewardWei = v;
+    }
+    const smooth = (oldRate, est) =>
+      est === null ? oldRate : (oldRate > 0 ? oldRate * 0.6 + est * 0.4 : est);
+    // Large drop (claim): snap display to actual and reset rates.
+    const estimate = rewardEstimate(tk.actualTotal, tk.rateTotal, tk.actualAt, now);
+    const snap = Number(newTotal) < estimate - Math.max(1e15, (tk.rateTotal || 0) * 15);
+    if (newTotal < tk.actualTotal) tk.rateTotal = 0;
+    else tk.rateTotal = smooth(tk.rateTotal,
+      estimateRewardRate(tk.actualTotal, tk.actualAt, newTotal, now));
+    for (const [val, v] of newByVal) {
+      const prev = tk.actualByVal.get(val) ?? 0n;
+      if (v < prev) tk.rateByVal.set(val, 0);
+      else tk.rateByVal.set(val, smooth(tk.rateByVal.get(val) || 0,
+        estimateRewardRate(prev, tk.actualAt, v, now)));
+    }
+    tk.actualTotal = newTotal;
+    tk.actualByVal = newByVal;
+    tk.actualAt = now;
+    myState.totalRewards = newTotal;
+    if (snap) {
+      tk.shownTotal = Number(newTotal);
+      tk.shownByVal = new Map([...newByVal].map(([k, v]) => [k, Number(v)]));
+    }
+    // Claim buttons follow the synced actuals.
+    const claimable = myState.delegations.filter((d) => (d.rewardWei ?? 0n) >= CLAIM_MIN_WEI);
+    $("claimAllBtn").disabled = !claimable.length;
+    document.querySelectorAll('#myDelegations [data-act="withdraw"]').forEach((b) => {
+      const d = myState.delegations.find((x) => x.validator.valoper === b.dataset.val);
+      b.disabled = !d || (d.rewardWei ?? 0n) < CLAIM_MIN_WEI;
+    });
+    renderRewardValues();
+  } catch { /* keep counting from last actual; next sync retries */ }
+  finally { tk.syncing = false; }
+}
+function startRewardTicker() {
+  stopRewardTicker();
+  if (!myAddress || !myState) return;
+  const actualByVal = new Map(
+    myState.delegations.map((d) => [d.validator.valoper, d.rewardWei ?? 0n]));
+  rewardTicker = {
+    address: myAddress,
+    actualTotal: myState.totalRewards,
+    actualByVal,
+    actualAt: Date.now(),
+    rateTotal: 0,
+    rateByVal: new Map(),
+    shownTotal: Number(myState.totalRewards),
+    shownByVal: new Map([...actualByVal].map(([k, v]) => [k, Number(v)])),
+    tickTimer: null, syncTimer: null, syncing: false, lastTotalLen: 0,
+  };
+  renderRewardValues();
+  rewardTicker.tickTimer = setInterval(renderRewardValues, REWARD_TICK_MS);
+  rewardTicker.syncTimer = setInterval(syncRewards, REWARD_SYNC_MS);
+}
 
 // ---- wallet ------------------------------------------------------------------
 async function ensureChain(eth) {
@@ -207,6 +328,7 @@ async function disconnect() {
   } catch { /* wallet without revoke support: local disconnect only */ }
   // This site persists no "was connected" flag (only language/theme),
   // so clearing the in-memory session state is the whole local reset.
+  stopRewardTicker();
   myAddress = null;
   myState = null;
   myValidator = null;
@@ -316,7 +438,7 @@ function renderMine() {
   const s = myState;
   $("stAvailable").textContent = format42Personal(s.balance) + " 42";
   $("stDelegated").textContent = format42Personal(s.totalDelegated) + " 42";
-  $("stRewards").textContent = format42Personal(s.totalRewards) + " 42";
+  $("stRewards").textContent = format42Reward(s.totalRewards) + " 42";
   $("stUnbonding").textContent = s.unbonding.length
     ? `${format42Personal(s.unbondingTotal)} 42 (${s.unbonding.length})` : "0 42";
   fitStatusAmounts();
@@ -332,7 +454,7 @@ function renderMine() {
       <div class="deleg">
         <div class="head">
           <b>${esc(d.validator.moniker || t("noName"))}</b>
-          <span class="amount-line">${t("delegatedLine", format42Personal(d.amountWei), format42Personal(d.rewardWei ?? 0n))}</span>
+          <span class="amount-line">${t("delegatedLine", format42Personal(d.amountWei), `<span class="reward-amt" data-val="${esc(d.validator.valoper)}">${format42Reward(d.rewardWei ?? 0n)}</span>`)}</span>
         </div>
         <div class="row">
           <button data-act="more" data-val="${esc(d.validator.valoper)}">${t("actMore")}</button>
@@ -359,6 +481,7 @@ function renderMine() {
   } else ub.innerHTML = "";
   bindDelegationButtons();
   renderValidators();
+  startRewardTicker();
 }
 
 function renderCommission() {

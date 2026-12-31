@@ -156,6 +156,40 @@ export function format42Personal(wei) {
   }
   return (neg ? "-" : "") + whole.toLocaleString("en-US") + (frac ? "." + frac : "");
 }
+// Reward display (2026-12-31, user instruction): accumulated rewards are
+// shown to exactly 7 decimal places, trailing zeros included, truncated
+// never rounded — so the real-time count-up in main.js is visible digit
+// by digit. Accepts BigInt wei, or a Number of wei (the count-up estimate
+// between chain reads is fractional wei). Display only.
+const REWARD_UNIT_WEI = 10n ** 11n; // 0.0000001 [42] in wei
+export function format42Reward(wei) {
+  let units; // count of 1e-7 [42], truncated toward zero
+  if (typeof wei === "bigint") {
+    units = wei / REWARD_UNIT_WEI;
+  } else {
+    const n = Number(wei || 0);
+    units = BigInt(Math.trunc(n / 1e11));
+  }
+  const neg = units < 0n; if (neg) units = -units;
+  const whole = units / 10000000n;
+  const frac = (units % 10000000n).toString().padStart(7, "0");
+  return (neg ? "-" : "") + whole.toLocaleString("en-US") + "." + frac;
+}
+// Estimate the reward accrual rate (wei/second, Number) from two chain
+// reads. Returns null when the pair cannot support an estimate: no time
+// passed, rewards decreased (claim) or stayed flat (no new block yet),
+// or the implied rate is implausible (> 1 [42]/s — a jump from e.g. a
+// delegation change, not accrual). Callers keep the previous rate on null
+// and reset it themselves on a decrease.
+export function estimateRewardRate(prevWei, prevMs, nextWei, nextMs) {
+  const dtMs = Number(nextMs) - Number(prevMs);
+  if (!(dtMs >= 500) || dtMs > 120000) return null;
+  const diff = BigInt(nextWei) - BigInt(prevWei);
+  if (diff <= 0n) return null;
+  const rate = Number(diff) / (dtMs / 1000);
+  if (!(rate > 0) || rate > 1e18) return null;
+  return rate;
+}
 export function weiToDecimalString(v) {
   v = BigInt(v);
   const whole = v / E18;
